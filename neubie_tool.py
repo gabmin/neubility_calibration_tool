@@ -126,12 +126,6 @@ _ROS2_ENV_CACHE = None
 
 
 def _ros2_env() -> dict:
-    """ros2/rviz2는 보통 ~/.bashrc의 'source /opt/ros/<distro>/setup.bash'로
-    PATH에 들어온다. 이건 인터랙티브 bash 쉘에서만 실행되므로, 터미널에서 실행할 땐
-    보이지만 앱 메뉴/.desktop 아이콘으로 실행하면 이 앱은 그 쉘을 거치지 않아
-    PATH에 ros2/rviz2가 없어 'No such file or directory' 에러가 난다. 이미 PATH에
-    있으면 그대로 쓰고, 없으면 /opt/ros/*/setup.bash를 찾아 직접 source한 환경을
-    병합해서 리턴한다."""
     global _ROS2_ENV_CACHE
     if _ROS2_ENV_CACHE is not None:
         return _ROS2_ENV_CACHE
@@ -144,6 +138,7 @@ def _ros2_env() -> dict:
             result = subprocess.run(
                 ["bash", "-c", f"source {shlex.quote(setup_script)} && env -0"],
                 capture_output=True, timeout=10,
+                env=env,                      # ← 추가: 빌드 파일 라이브러리 경로 복원
             )
         except Exception:
             continue
@@ -154,10 +149,10 @@ def _ros2_env() -> dict:
             if b"=" in line:
                 k, _, v = line.partition(b"=")
                 merged[k.decode(errors="replace")] = v.decode(errors="replace")
-        _ROS2_ENV_CACHE = merged
-        return merged
-    _ROS2_ENV_CACHE = env
-    return env
+        if shutil.which("ros2", path=merged.get("PATH")):   # ← 추가: 진짜 찾았을 때만 캐시
+            _ROS2_ENV_CACHE = merged
+            return merged
+    return env   # ← 변경: 실패는 캐시하지 않음 (다음 클릭 때 다시 시도)
 
 
 def _ssh_proxy_opts(bastion_user: str) -> str:
