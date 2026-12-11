@@ -35,6 +35,13 @@ def _resource_path(rel_path: str) -> str:
 ICON_PATH = _resource_path("assets/icon.png")
 BASTION_HOST = "bastion.neubie.co.kr"
 XAVIER_USER = "linkxavier"
+# 로봇 종류별 접속 계정 — R2는 Xavier, R3는 Orin AGX 보드를 쓴다.
+ROBOT_TYPES = {
+    "R2 (Xavier)": "linkxavier",
+    "R3 (Orin AGX)": "linkorinagx",
+}
+DEFAULT_ROBOT_TYPE = "R2 (Xavier)"
+BOARD_NAMES = {"linkxavier": "Xavier", "linkorinagx": "Orin"}  # 화면 표시용 보드 이름
 BAG_REMOTE_BASE = "/media/link"
 LOCAL_HOME = os.path.expanduser("~")
 TOPICS = ["/combine_ground_msg", "/combine_msg"]
@@ -83,12 +90,12 @@ def _is_stale_mux_error(text: str) -> bool:
     return bool(_STALE_MUX_RE.search(text or ""))
 
 
-def _reset_control_masters(bastion_user: str, robot_ip: str):
+def _reset_control_masters(bastion_user: str, robot_ip: str, robot_user: str = XAVIER_USER):
     """살아있는 척하지만 실제로는 먹통인(절전/네트워크 전환 후) ControlPersist 마스터를
     강제로 종료하고 소켓 파일을 지운다. 다음 연결이 새 마스터로 깨끗하게 맺어진다."""
     for control_path in (
         BASTION_CONTROL_PATH.replace("%r", bastion_user),
-        XAVIER_CONTROL_PATH.replace("%r", XAVIER_USER).replace("%h", robot_ip).replace("%p", "22"),
+        XAVIER_CONTROL_PATH.replace("%r", robot_user).replace("%h", robot_ip).replace("%p", "22"),
     ):
         try:
             subprocess.run(
@@ -251,8 +258,10 @@ class Cancelled(Exception):
 # SSHRunner
 # ──────────────────────────────────────────────────────────────
 class SSHRunner:
-    def __init__(self, robot_ip, bastion_user, bastion_pw, xavier_pw, log_fn, qc_pw=None):
+    def __init__(self, robot_ip, bastion_user, bastion_pw, xavier_pw, log_fn, qc_pw=None,
+                 robot_user=XAVIER_USER):
         self.robot_ip = robot_ip
+        self.robot_user = robot_user
         self.bastion_user = bastion_user
         self.bastion_pw = bastion_pw
         self.xavier_pw = xavier_pw
@@ -260,7 +269,7 @@ class SSHRunner:
         self.log = log_fn
         _cleanup_dead_control_socket(BASTION_CONTROL_PATH.replace("%r", bastion_user))
         _cleanup_dead_control_socket(
-            XAVIER_CONTROL_PATH.replace("%r", XAVIER_USER).replace("%h", robot_ip).replace("%p", "22")
+            XAVIER_CONTROL_PATH.replace("%r", robot_user).replace("%h", robot_ip).replace("%p", "22")
         )
         self._current_child = None
         self._cancel_requested = False
@@ -282,7 +291,7 @@ class SSHRunner:
             flags += "-tt "
         if x11:
             flags += "-Y "  # trusted X11 forwarding (depth/cam 창 로컬 표시용)
-        return f"ssh {flags}{_ssh_proxy_opts(self.bastion_user)} {XAVIER_USER}@{self.robot_ip}"
+        return f"ssh {flags}{_ssh_proxy_opts(self.bastion_user)} {self.robot_user}@{self.robot_ip}"
 
     def _send_password(self, child, idx: int, before_chunk: str, sent: dict):
         """
@@ -298,7 +307,7 @@ class SSHRunner:
             return
         if idx == 3:
             target = child.match.group(1).decode(errors="replace") if child.match and child.match.lastindex else ""
-            if target == XAVIER_USER:
+            if target == self.robot_user:
                 child.sendline(self.xavier_pw)
             else:
                 child.sendline(self.qc_pw)
@@ -330,7 +339,7 @@ class SSHRunner:
             if not _is_stale_mux_error(str(exc)):
                 raise
             _log("[재시도] SSH 연결 캐시가 끊겨 있어 초기화 후 다시 시도합니다...")
-            _reset_control_masters(self.bastion_user, self.robot_ip)
+            _reset_control_masters(self.bastion_user, self.robot_ip, self.robot_user)
             return self._run_remote_once(cmd, timeout, tty, x11, _log)
 
     def _run_remote_once(self, cmd, timeout, tty, x11, _log):
@@ -399,13 +408,13 @@ class SSHRunner:
             if not _is_stale_mux_error(str(exc)):
                 raise
             self.log("[재시도] SSH 연결 캐시가 끊겨 있어 초기화 후 다시 시도합니다...")
-            _reset_control_masters(self.bastion_user, self.robot_ip)
+            _reset_control_masters(self.bastion_user, self.robot_ip, self.robot_user)
             self._run_scp_once(remote_path, local_dest)
 
     def _run_scp_once(self, remote_path: str, local_dest: str):
         cmd = (
             f"scp -r {_ssh_proxy_opts(self.bastion_user)} "
-            f"{XAVIER_USER}@{self.robot_ip}:{remote_path} {local_dest}/"
+            f"{self.robot_user}@{self.robot_ip}:{remote_path} {local_dest}/"
         )
         self.log(f"[SCP] 다운로드 시작: {remote_path} → {local_dest}/")
         child = pexpect.spawn("/bin/bash", ["-c", cmd], encoding=None, timeout=SCP_TIMEOUT,
@@ -476,9 +485,10 @@ def _bag_local_path() -> str:
 
 
 def do_xavier_connect(runner: SSHRunner, log):
-    log("=== Xavier 접속 확인 ===")
+    board = BOARD_NAMES.get(runner.robot_user, "로봇")
+    log(f"=== {board} 접속 확인 ({runner.robot_user}@{runner.robot_ip}) ===")
     runner.run_remote_interactive("echo __ok__", timeout=30)
-    log("Xavier 접속 확인 완료 ✓", color="green")
+    log(f"{board} 접속 확인 완료 ✓", color="green")
 
 
 def do_logger_stop(runner: SSHRunner, log):
@@ -670,6 +680,7 @@ class App(tk.Tk):
         self._build_ui()
         self._set_buttons(True)  # 시작 시 Xavier 접속 필요 버튼 잠금
         self._load_config()
+        self._apply_robot_type_labels()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._open_xterm()  # 로컬 터미널은 항상 열려있는 상태로 유지
 
@@ -705,54 +716,67 @@ class App(tk.Tk):
             event.widget.icursor(tk.END)
             return "break"
 
+        tk.Label(info_frame, text="로봇 종류:", anchor="e", width=LBL_W).grid(
+            row=0, column=0, sticky="e", padx=4, pady=3
+        )
+        self._robot_type_var = tk.StringVar(value=DEFAULT_ROBOT_TYPE)
+        type_frame = tk.Frame(info_frame)
+        type_frame.grid(row=0, column=1, columnspan=5, sticky="w", padx=4, pady=3)
+        for name, user in ROBOT_TYPES.items():
+            tk.Radiobutton(
+                type_frame, text=f"{name}  [{user}]", value=name,
+                variable=self._robot_type_var, command=self._on_robot_type_change,
+            ).pack(side=tk.LEFT, padx=(0, 14))
+
+
         # 로봇 IP / bastion ID — 끝까지 flex 확장
         for i, label in enumerate(["로봇 IP", "bastion ID"]):
             tk.Label(info_frame, text=label + ":", anchor="e", width=LBL_W).grid(
-                row=i, column=0, sticky="e", padx=4, pady=3
+                row=i + 1, column=0, sticky="e", padx=4, pady=3
             )
             ent = tk.Entry(info_frame)
             ent.bind("<Control-a>", _select_all)
             if label == "로봇 IP":
-                ent.grid(row=i, column=1, columnspan=4, sticky="ew", padx=4, pady=3)
+                ent.grid(row=i + 1, column=1, columnspan=4, sticky="ew", padx=4, pady=3)
                 clear_btn = tk.Button(
                     info_frame, text="✕", width=2,
                     command=lambda e=ent: (e.delete(0, tk.END), e.focus_set()),
                 )
-                clear_btn.grid(row=i, column=5, padx=(0, 4), pady=3)
+                clear_btn.grid(row=i + 1, column=5, padx=(0, 4), pady=3)
             else:
-                ent.grid(row=i, column=1, columnspan=5, sticky="ew", padx=4, pady=3)
+                ent.grid(row=i + 1, column=1, columnspan=5, sticky="ew", padx=4, pady=3)
             self._entries[label] = ent
 
         # bastion PW — bastion ID와 동일한 폭(거의 풀사이즈)
         tk.Label(info_frame, text="bastion PW:", anchor="e", width=LBL_W).grid(
-            row=2, column=0, sticky="e", padx=4, pady=3
+            row=3, column=0, sticky="e", padx=4, pady=3
         )
         bpw_ent = tk.Entry(info_frame, show="*")
         bpw_ent.bind("<Control-a>", _select_all)
-        bpw_ent.grid(row=2, column=1, columnspan=4, sticky="ew", padx=4, pady=3)
+        bpw_ent.grid(row=3, column=1, columnspan=4, sticky="ew", padx=4, pady=3)
         self._entries["bastion PW"] = bpw_ent
         bpw_eye_btn = tk.Button(info_frame, text="◉", width=2)
         bpw_eye_btn.config(command=lambda e=bpw_ent, b=bpw_eye_btn: self._toggle_pw(e, b))
-        bpw_eye_btn.grid(row=2, column=5, padx=(0, 4), pady=3)
+        bpw_eye_btn.grid(row=3, column=5, padx=(0, 4), pady=3)
 
         # Xavier PW / QC PW — 한 줄에 나란히, 동일 폭 2열
         for label, col0 in [("Xavier PW", 0), ("QC PW", 3)]:
-            tk.Label(info_frame, text=label + ":", anchor="e", width=LBL_W).grid(
-                row=3, column=col0, sticky="e", padx=4, pady=3
-            )
+            lbl_widget = tk.Label(info_frame, text=label + ":", anchor="e", width=LBL_W)
+            lbl_widget.grid(row=4, column=col0, sticky="e", padx=4, pady=3)
+            if label == "Xavier PW":
+                self._board_pw_label = lbl_widget
             ent = tk.Entry(info_frame, show="*")
             ent.bind("<Control-a>", _select_all)
-            ent.grid(row=3, column=col0 + 1, sticky="ew", padx=4, pady=3)
+            ent.grid(row=4, column=col0 + 1, sticky="ew", padx=4, pady=3)
             self._entries[label] = ent
             eye_btn = tk.Button(info_frame, text="◉", width=2)
             eye_btn.config(command=lambda e=ent, b=eye_btn: self._toggle_pw(e, b))
-            eye_btn.grid(row=3, column=col0 + 2, padx=(0, 4), pady=3)
+            eye_btn.grid(row=4, column=col0 + 2, padx=(0, 4), pady=3)
 
-        tk.Label(
-            info_frame,
-            text="※ QC 점검 중 pi1/2/3 접속 PW. 비워두면 Xavier PW를 그대로 사용합니다.",
-            anchor="w", fg="#808080", font=("Monospace", 9),
-        ).grid(row=4, column=0, columnspan=6, sticky="w", padx=4, pady=(0, 4))
+        self._qc_hint_label = tk.Label(
+            info_frame, anchor="w", fg="#808080", font=("Monospace", 9),
+        )
+        self._qc_hint_label.grid(row=5, column=0, columnspan=6, sticky="w", padx=4, pady=(0, 4))
 
         self._remember_var = tk.BooleanVar(value=False)
         tk.Checkbutton(
@@ -760,7 +784,25 @@ class App(tk.Tk):
             text="ID/PW 기억하기  (로봇 IP, 모든 ID/PW를 이 컴퓨터에 평문 저장)",
             variable=self._remember_var,
             command=self._on_remember_toggle,
-        ).grid(row=5, column=0, columnspan=6, sticky="w", padx=4, pady=(2, 6))
+        ).grid(row=6, column=0, columnspan=6, sticky="w", padx=4, pady=(2, 6))
+
+        # X11의 Tk Entry는 붙여넣기 시 선택 영역을 지우지 않고 뒤에 이어 붙이므로,
+        # (Windows/Mac처럼) 선택된 텍스트를 붙여넣는 내용으로 교체하도록 덮어쓴다.
+        def _paste_replace(event):
+            w = event.widget
+            try:
+                text = "".join(w.clipboard_get().splitlines())
+            except tk.TclError:
+                return "break"
+            try:
+                w.delete("sel.first", "sel.last")
+            except tk.TclError:
+                pass
+            w.insert("insert", text)
+            return "break"
+
+        for ent in self._entries.values():
+            ent.bind("<<Paste>>", _paste_replace)
 
         self._buttons = []
 
@@ -890,6 +932,8 @@ class App(tk.Tk):
             self._entries["bastion PW"].insert(0, cfg.get("bastion_pw", ""))
             self._entries["Xavier PW"].insert(0, cfg.get("xavier_pw", ""))
             self._entries["QC PW"].insert(0, cfg.get("qc_pw", ""))
+            if cfg.get("robot_type") in ROBOT_TYPES:
+                self._robot_type_var.set(cfg["robot_type"])
             self._remember_var.set(True)
         except Exception:
             pass
@@ -901,6 +945,7 @@ class App(tk.Tk):
             "bastion_pw": self._entries["bastion PW"].get(),
             "xavier_pw": self._entries["Xavier PW"].get(),
             "qc_pw": self._entries["QC PW"].get(),
+            "robot_type": self._robot_type_var.get(),
         }
         try:
             with open(CONFIG_FILE, "w") as f:
@@ -931,9 +976,30 @@ class App(tk.Tk):
             messagebox.showwarning("입력 오류", "bastion PW를 입력하세요.")
             return None
         if not xpw:
-            messagebox.showwarning("입력 오류", "Xavier PW를 입력하세요.")
+            messagebox.showwarning("입력 오류", f"{self._board_name()} PW를 입력하세요.")
             return None
         return ip, self._entries["bastion ID"].get().strip() or "gabmin", bpw, xpw, qpw
+
+    def _robot_user(self) -> str:
+        return ROBOT_TYPES.get(self._robot_type_var.get(), XAVIER_USER)
+
+    def _board_name(self) -> str:
+        return BOARD_NAMES.get(self._robot_user(), "Xavier")
+
+    def _apply_robot_type_labels(self):
+        board = self._board_name()
+        self._xavier_status_btn.config(text=f"{board} 접속")
+        self._board_pw_label.config(text=f"{board} PW:")
+        self._qc_hint_label.config(
+            text=f"※ QC 점검 중 pi1/2/3 접속 PW. 비워두면 {board} PW를 그대로 사용합니다."
+        )
+
+    def _on_robot_type_change(self):
+        self._apply_robot_type_labels()
+        # 계정이 바뀌면 이전 계정으로 맺어둔 접속 상태는 더 이상 유효하지 않다.
+        self._set_xavier_status(False)
+        if self._remember_var.get():
+            self._save_config()
 
     def _make_runner(self):
         result = self._validate_inputs()
@@ -941,7 +1007,7 @@ class App(tk.Tk):
             return None
         ip, bu, bpw, xpw, qpw = result
         return SSHRunner(robot_ip=ip, bastion_user=bu, bastion_pw=bpw, xavier_pw=xpw,
-                          qc_pw=qpw, log_fn=self.log)
+                          qc_pw=qpw, log_fn=self.log, robot_user=self._robot_user())
 
     # ── 로그 출력 ─────────────────────────────────────────────
     def log(self, msg: str, color: str = None, overwrite: bool = False):
@@ -1085,14 +1151,16 @@ class App(tk.Tk):
         if not (ip and bpw and xpw):
             return  # 접속 정보가 없으면(=한 번도 안 썼으면) 정리할 것도 없음
 
-        runner = SSHRunner(robot_ip=ip, bastion_user=bu, bastion_pw=bpw, xavier_pw=xpw, log_fn=self.log)
+        robot_user = self._robot_user()
+        runner = SSHRunner(robot_ip=ip, bastion_user=bu, bastion_pw=bpw, xavier_pw=xpw,
+                           log_fn=self.log, robot_user=robot_user)
         try:
             do_logger_start(runner, self.log)
         except Exception as exc:
             self.log(f"[종료 정리] 로거 재시작 실패: {exc}", color="red")
 
         for control_path, user, host in (
-            (XAVIER_CONTROL_PATH, XAVIER_USER, ip),
+            (XAVIER_CONTROL_PATH, robot_user, ip),
             (BASTION_CONTROL_PATH, bu, BASTION_HOST),
         ):
             try:

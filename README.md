@@ -68,7 +68,7 @@ Python/pexpect/tkinter 설치가 필요 없습니다. 단, `xterm`/`xdotool`/`ss
 
 - **로봇 IP**: 로봇마다 다르므로 매번 입력
 - **bastion 계정 / bastion 비번**: bastion 서버(`bastion.neubie.co.kr`) 접속 계정
-- **Xavier 비번**: 로봇(자비에, 계정 `linkxavier`) 접속 비밀번호
+- **Xavier 비번**: 로봇 접속 비밀번호. 계정은 "로봇 종류" 선택에 따라 자동으로 정해진다 — R2(Xavier)는 `linkxavier`, R3(Orin AGX)는 `linkorinagx`
 - **QC 비번**: QC 점검 중 pi1/2/3 접속에 쓰이는 비밀번호. 로봇에 따라 Xavier 비번과 다를 수 있어 별도 입력란으로 분리되어 있으며, 비워두면 Xavier 비번을 그대로 재사용합니다.
 
 비밀번호는 코드에 하드코딩되어 있지 않고 GUI 입력란을 통해서만 전달됩니다.
